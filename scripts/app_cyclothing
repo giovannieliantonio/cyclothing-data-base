@@ -1,0 +1,383 @@
+"""
+Cyclothing - Panel de ventas
+Muestra: ventas del mes, prenda más vendida y clientes.
+
+Requisitos:  pip install psycopg2-binary matplotlib
+Ejecutar:    python app_cyclothing.py
+"""
+import os
+import tkinter as tk
+from datetime import date
+from tkinter import messagebox, ttk
+
+import psycopg2
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+
+
+DB_CONFIG = psycopg2.connect(host='10.7.50.11',
+                       database= 'cyclothing',
+                       user= 'cyclothing_dev',
+                       password= 'nMqst7a4')
+
+MESES = [
+    "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
+]
+
+
+# === FUNCIONES AUXILIARES ===
+def consultar(sql, params=()):
+    """Ejecuta un SELECT y devuelve todas las filas."""
+    con = psycopg2.connect(**DB_CONFIG)
+    try:
+        with con.cursor() as cur:
+            cur.execute(sql, params)
+            return cur.fetchall()
+    finally:
+        con.close()
+
+
+def clp(valor):
+    """Formatea un número como pesos chilenos: $12.345"""
+    return "$" + f"{float(valor or 0):,.0f}".replace(",", ".")
+
+
+def rango_mes(anio, mes):
+    """Devuelve (primer día del mes, primer día del mes siguiente)."""
+    inicio = date(anio, mes, 1)
+    fin = date(anio + 1, 1, 1) if mes == 12 else date(anio, mes + 1, 1)
+    return inicio, fin
+
+
+def crear_tabla(parent, columnas):
+    """Crea un Treeview con scrollbar. columnas = [(id, titulo, ancho, anchor)]"""
+    frame = ttk.Frame(parent)
+    tree = ttk.Treeview(
+        frame, columns=[c[0] for c in columnas], show="headings", height=8
+    )
+    for col_id, titulo, ancho, anchor in columnas:
+        tree.heading(col_id, text=titulo)
+        tree.column(col_id, width=ancho, anchor=anchor)
+    scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=scroll.set)
+    tree.pack(side="left", fill="both", expand=True)
+    scroll.pack(side="right", fill="y")
+    return frame, tree
+
+
+def llenar_tabla(tree, filas):
+    tree.delete(*tree.get_children())
+    for fila in filas:
+        tree.insert("", tk.END, values=fila)
+
+
+# === APLICACIÓN ===
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Cyclothing - Panel de ventas")
+        self.geometry("1050x720")
+
+        self._crear_barra_periodo()
+
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+        self._crear_tab_ventas()
+        self._crear_tab_prendas()
+        self._crear_tab_clientes()
+
+        self._cargar_estados()
+        self.actualizar_todo()
+
+    # ---------- Barra superior: mes / año / estado ----------
+    def _crear_barra_periodo(self):
+        barra = ttk.LabelFrame(self, text=" Período ")
+        barra.pack(fill="x", padx=10, pady=10)
+
+        hoy = date.today()
+        ttk.Label(barra, text="Mes:").pack(side="left", padx=(10, 2), pady=8)
+        self.cmb_mes = ttk.Combobox(barra, values=MESES, state="readonly", width=12)
+        self.cmb_mes.current(hoy.month - 1)
+        self.cmb_mes.pack(side="left")
+
+        ttk.Label(barra, text="Año:").pack(side="left", padx=(15, 2))
+        self.spn_anio = ttk.Spinbox(barra, from_=2000, to=2100, width=6)
+        self.spn_anio.set(hoy.year)
+        self.spn_anio.pack(side="left")
+
+        ttk.Label(barra, text="Estado del pedido:").pack(side="left", padx=(15, 2))
+        self.cmb_estado = ttk.Combobox(barra, values=["Todos"], state="readonly", width=16)
+        self.cmb_estado.current(0)
+        self.cmb_estado.pack(side="left")
+
+        ttk.Button(barra, text="Actualizar", command=self.actualizar_todo).pack(
+            side="left", padx=15
+        )
+
+    def _cargar_estados(self):
+        """Llena el combo de estados con los valores que existan en la BD."""
+        try:
+            filas = consultar(
+                "SELECT DISTINCT estado_pedido FROM pedido "
+                "WHERE estado_pedido IS NOT NULL ORDER BY 1"
+            )
+            self.cmb_estado["values"] = ["Todos"] + [f[0] for f in filas]
+        except Exception as e:
+            messagebox.showerror("Error de conexión", f"No se pudo conectar a la base de datos:\n{e}")
+
+    def _periodo(self):
+        mes = MESES.index(self.cmb_mes.get()) + 1
+        try:
+            anio = int(self.spn_anio.get())
+        except ValueError:
+            anio = date.today().year
+        return anio, mes
+
+    def _filtro_pedidos(self, todo_historial=False):
+        """Arma el WHERE (mes + estado) para consultas sobre la tabla pedido (alias p)."""
+        cond, params = [], []
+        if not todo_historial:
+            anio, mes = self._periodo()
+            ini, fin = rango_mes(anio, mes)
+            cond.append("p.fecha_pedido >= %s AND p.fecha_pedido < %s")
+            params += [ini, fin]
+        estado = self.cmb_estado.get()
+        if estado and estado != "Todos":
+            cond.append("p.estado_pedido = %s")
+            params.append(estado)
+        where = ("WHERE " + " AND ".join(cond)) if cond else ""
+        return where, params
+
+    def actualizar_todo(self):
+        try:
+            self.cargar_ventas()
+            self.cargar_prendas()
+            self.cargar_clientes()
+        except Exception as e:
+            messagebox.showerror("Error", f"Ocurrió un error al consultar la base de datos:\n{e}")
+
+    # ---------- Pestaña 1: Ventas del mes ----------
+    def _crear_tab_ventas(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="  Ventas del mes  ")
+
+        resumen = ttk.Frame(tab)
+        resumen.pack(fill="x", padx=10, pady=10)
+        self.lbl_total = ttk.Label(resumen, text="Total: -", font=("Segoe UI", 14, "bold"))
+        self.lbl_total.pack(side="left", padx=(0, 30))
+        self.lbl_pedidos = ttk.Label(resumen, text="Pedidos: -", font=("Segoe UI", 11))
+        self.lbl_pedidos.pack(side="left", padx=(0, 30))
+        self.lbl_promedio = ttk.Label(resumen, text="Ticket promedio: -", font=("Segoe UI", 11))
+        self.lbl_promedio.pack(side="left")
+
+        self.fig_ventas = Figure(figsize=(8, 2.6), dpi=100)
+        self.ax_ventas = self.fig_ventas.add_subplot(111)
+        self.canvas_ventas = FigureCanvasTkAgg(self.fig_ventas, master=tab)
+        self.canvas_ventas.get_tk_widget().pack(fill="x", padx=10)
+
+        columnas = [
+            ("id", "N° Pedido", 80, "center"),
+            ("fecha", "Fecha", 100, "center"),
+            ("cliente", "Cliente", 220, "w"),
+            ("estado", "Estado", 110, "center"),
+            ("subtotal", "Subtotal", 110, "e"),
+            ("descuento", "Descuento", 100, "e"),
+            ("total", "Total", 110, "e"),
+        ]
+        frame, self.tree_ventas = crear_tabla(tab, columnas)
+        frame.pack(fill="both", expand=True, padx=10, pady=10)
+
+    def cargar_ventas(self):
+        where, params = self._filtro_pedidos()
+        sql = f"""
+            SELECT p.id_pedido,
+                   p.fecha_pedido,
+                   c.nombre || ' ' || c.apellido AS cliente,
+                   p.estado_pedido,
+                   COALESCE(SUM(dp.precio_venta), 0) AS subtotal,
+                   COALESCE(p.descuento_monto, 0)    AS descuento
+            FROM pedido p
+            INNER JOIN cliente c ON c.rut_cliente = p.rut_cliente
+            LEFT JOIN detalle_pedido dp ON dp.id_pedido = p.id_pedido
+            {where}
+            GROUP BY p.id_pedido, p.fecha_pedido, c.nombre, c.apellido,
+                     p.estado_pedido, p.descuento_monto
+            ORDER BY p.fecha_pedido, p.id_pedido
+        """
+        filas = consultar(sql, params)
+
+        filas_tabla, total_mes, ventas_dia = [], 0, {}
+        for id_p, fecha, cliente, estado, subtotal, descuento in filas:
+            total = float(subtotal) - float(descuento)
+            total_mes += total
+            ventas_dia[fecha.day] = ventas_dia.get(fecha.day, 0) + total
+            filas_tabla.append(
+                (id_p, fecha.strftime("%d-%m-%Y"), cliente, estado,
+                 clp(subtotal), clp(descuento), clp(total))
+            )
+        llenar_tabla(self.tree_ventas, filas_tabla)
+
+        n = len(filas)
+        self.lbl_total.config(text=f"Total: {clp(total_mes)}")
+        self.lbl_pedidos.config(text=f"Pedidos: {n}")
+        self.lbl_promedio.config(text=f"Ticket promedio: {clp(total_mes / n if n else 0)}")
+
+        # Gráfico de ventas por día
+        anio, mes = self._periodo()
+        ini, fin = rango_mes(anio, mes)
+        dias = (fin - ini).days
+        self.ax_ventas.clear()
+        self.ax_ventas.bar(
+            range(1, dias + 1), [ventas_dia.get(d, 0) for d in range(1, dias + 1)],
+            color="#4CAF50",
+        )
+        self.ax_ventas.set_title(f"Ventas por día - {MESES[mes - 1]} {anio}", fontsize=10)
+        self.ax_ventas.set_xlabel("Día del mes", fontsize=8)
+        self.ax_ventas.set_xlim(0, dias + 1)
+        self.ax_ventas.tick_params(labelsize=8)
+        self.fig_ventas.tight_layout()
+        self.canvas_ventas.draw()
+
+    # ---------- Pestaña 2: Prenda más vendida ----------
+    def _crear_tab_prendas(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="  Prenda más vendida  ")
+
+        arriba = ttk.Frame(tab)
+        arriba.pack(fill="x", padx=10, pady=10)
+        self.lbl_top = ttk.Label(arriba, text="Más vendida: -", font=("Segoe UI", 14, "bold"))
+        self.lbl_top.pack(side="left")
+        self.var_historico = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            arriba, text="Ver todo el historial (ignorar mes)",
+            variable=self.var_historico, command=self.cargar_prendas,
+        ).pack(side="right")
+
+        centro = ttk.Frame(tab)
+        centro.pack(fill="both", expand=True, padx=10)
+
+        izq = ttk.Frame(centro)
+        izq.pack(side="left", fill="both", expand=True)
+        ttk.Label(izq, text="Por tipo de ropa", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        cols_tipo = [
+            ("tipo", "Tipo de ropa", 150, "w"),
+            ("cant", "Unidades", 70, "center"),
+            ("monto", "Monto vendido", 110, "e"),
+        ]
+        f1, self.tree_tipos = crear_tabla(izq, cols_tipo)
+        f1.pack(fill="both", expand=True, pady=(0, 10))
+
+        ttk.Label(izq, text="Por marca", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        cols_marca = [
+            ("marca", "Marca", 150, "w"),
+            ("cant", "Unidades", 70, "center"),
+            ("monto", "Monto vendido", 110, "e"),
+        ]
+        f2, self.tree_marcas = crear_tabla(izq, cols_marca)
+        f2.pack(fill="both", expand=True)
+
+        self.fig_pie = Figure(figsize=(4.5, 4), dpi=100)
+        self.ax_pie = self.fig_pie.add_subplot(111)
+        self.canvas_pie = FigureCanvasTkAgg(self.fig_pie, master=centro)
+        self.canvas_pie.get_tk_widget().pack(side="right", fill="both", expand=True, padx=(10, 0))
+
+    def cargar_prendas(self):
+        where, params = self._filtro_pedidos(self.var_historico.get())
+        base = f"""
+            FROM detalle_pedido dp
+            INNER JOIN pedido p     ON p.id_pedido = dp.id_pedido
+            INNER JOIN ropa r       ON r.codigo_prenda = dp.codigo_prenda
+            INNER JOIN tipo_ropa tr ON tr.id_tipo_ropa = r.id_tipo_ropa
+            INNER JOIN marca m      ON m.id_marca = r.id_marca
+            {where}
+        """
+        tipos = consultar(
+            f"SELECT tr.nombre_tipo, COUNT(*), SUM(dp.precio_venta) {base} "
+            "GROUP BY tr.nombre_tipo ORDER BY 2 DESC, 3 DESC",
+            params,
+        )
+        marcas = consultar(
+            f"SELECT m.nombre_marca, COUNT(*), SUM(dp.precio_venta) {base} "
+            "GROUP BY m.nombre_marca ORDER BY 2 DESC, 3 DESC",
+            params,
+        )
+
+        llenar_tabla(self.tree_tipos, [(t, c, clp(m)) for t, c, m in tipos])
+        llenar_tabla(self.tree_marcas, [(t, c, clp(m)) for t, c, m in marcas])
+
+        if tipos:
+            self.lbl_top.config(text=f"Más vendida: {tipos[0][0]} ({tipos[0][1]} unidades)")
+        else:
+            self.lbl_top.config(text="Más vendida: sin ventas en este período")
+
+        # Gráfico circular: top 5 por monto (como tu consulta original)
+        self.ax_pie.clear()
+        top5 = sorted(tipos, key=lambda x: x[2] or 0, reverse=True)[:5]
+        if top5:
+            self.ax_pie.pie(
+                [float(t[2]) for t in top5], labels=[t[0] for t in top5],
+                autopct="%1.1f%%", startangle=140,
+                wedgeprops={"edgecolor": "white", "linewidth": 1.5},
+                textprops={"fontsize": 8},
+            )
+            self.ax_pie.set_title("Top 5 tipos de ropa por monto", fontsize=10, fontweight="bold")
+        else:
+            self.ax_pie.text(0.5, 0.5, "Sin datos", ha="center", va="center")
+            self.ax_pie.axis("off")
+        self.fig_pie.tight_layout()
+        self.canvas_pie.draw()
+
+    # ---------- Pestaña 3: Clientes ----------
+    def _crear_tab_clientes(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="  Clientes  ")
+
+        barra = ttk.Frame(tab)
+        barra.pack(fill="x", padx=10, pady=10)
+        ttk.Label(barra, text="Buscar (nombre, apellido o RUT):").pack(side="left")
+        self.txt_buscar = ttk.Entry(barra, width=30)
+        self.txt_buscar.pack(side="left", padx=8)
+        self.txt_buscar.bind("<Return>", lambda e: self.cargar_clientes())
+        ttk.Button(barra, text="Buscar", command=self.cargar_clientes).pack(side="left")
+        self.lbl_n_clientes = ttk.Label(barra, text="")
+        self.lbl_n_clientes.pack(side="right")
+
+        columnas = [
+            ("rut", "RUT", 110, "center"),
+            ("nombre", "Nombre", 140, "w"),
+            ("apellido", "Apellido", 140, "w"),
+            ("telefonos", "Teléfonos", 180, "w"),
+            ("pedidos", "Pedidos", 70, "center"),
+            ("gastado", "Total gastado", 120, "e"),
+        ]
+        frame, self.tree_clientes = crear_tabla(tab, columnas)
+        frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+    def cargar_clientes(self):
+        patron = f"%{self.txt_buscar.get().strip()}%"
+        sql = """
+            SELECT c.rut_cliente, c.nombre, c.apellido,
+                   (SELECT string_agg(t.numero::text, ', ')
+                      FROM telefono t WHERE t.rut_cliente = c.rut_cliente) AS telefonos,
+                   (SELECT COUNT(*)
+                      FROM pedido p WHERE p.rut_cliente = c.rut_cliente) AS pedidos,
+                   (SELECT COALESCE(SUM(dp.precio_venta), 0)
+                      FROM pedido p
+                      INNER JOIN detalle_pedido dp ON dp.id_pedido = p.id_pedido
+                     WHERE p.rut_cliente = c.rut_cliente) AS gastado
+            FROM cliente c
+            WHERE c.nombre ILIKE %s OR c.apellido ILIKE %s OR c.rut_cliente::text ILIKE %s
+            ORDER BY c.apellido, c.nombre
+        """
+        filas = consultar(sql, (patron, patron, patron))
+        llenar_tabla(
+            self.tree_clientes,
+            [(r, n, a, tel or "-", ped, clp(g)) for r, n, a, tel, ped, g in filas],
+        )
+        self.lbl_n_clientes.config(text=f"{len(filas)} clientes")
+
+
+if __name__ == "__main__":
+    App().mainloop()
