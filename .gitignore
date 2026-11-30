@@ -36,3 +36,12 @@ venv/
 node_modules/
 __pycache__/
 *.pyc
+
+# ===== Salidas de app / build =====
+outputs/
+reports/
+*.png
+!docs/**/*.png
+/dist/
+/build/
+*.spec.bak
