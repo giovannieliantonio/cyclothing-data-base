@@ -15,6 +15,8 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 from db_cyclothing import db_config
+import export_cyclothing as export
+import prefs_cyclothing as prefs
 
 # Conexión por variables de entorno; sin credenciales hardcodeadas. Ver .env.example.
 DB_CONFIG = db_config()
@@ -78,8 +80,12 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Cyclothing - Panel de ventas")
-        self.geometry("1050x720")
+        self._prefs = prefs.load_prefs()
+        self.geometry(self._prefs.get("window") or "1050x720")
+        self.output_dir = os.environ.get("CYCLOTHING_OUTPUT_DIR", "outputs")
+        self._style = ttk.Style(self)
 
+        self._crear_menubar()
         self._crear_barra_periodo()
 
         self.notebook = ttk.Notebook(self)
@@ -91,9 +97,99 @@ class App(tk.Tk):
         self._crear_tab_detalle()
         self._crear_tab_subastas()
         self._crear_tab_multitelefono()
+        self._crear_tab_reservas()
+        self._crear_tab_qa()
 
         self._cargar_estados()
+        self._cargar_catalogos_filtros()
+        self._apply_theme(self._prefs.get("theme", "claro"))
         self.actualizar_todo()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---------- Menú, tema, persistencia, exportación ----------
+    def _crear_menubar(self):
+        menubar = tk.Menu(self)
+        m_archivo = tk.Menu(menubar, tearoff=0)
+        m_archivo.add_command(label="Exportar gráficos PNG", command=self.exportar_png)
+        m_archivo.add_separator()
+        m_archivo.add_command(label="Salir", command=self._on_close)
+        menubar.add_cascade(label="Archivo", menu=m_archivo)
+
+        m_ver = tk.Menu(menubar, tearoff=0)
+        self._var_tema = tk.StringVar(value=self._prefs.get("theme", "claro"))
+        m_ver.add_radiobutton(label="Tema claro", variable=self._var_tema, value="claro",
+                              command=lambda: self._apply_theme("claro"))
+        m_ver.add_radiobutton(label="Tema oscuro", variable=self._var_tema, value="oscuro",
+                              command=lambda: self._apply_theme("oscuro"))
+        menubar.add_cascade(label="Ver", menu=m_ver)
+        # idioma: solo español por ahora (preferencia persistida)
+        self.config(menu=menubar)
+
+    def _apply_theme(self, theme: str):
+        self._var_tema.set(theme)
+        try:
+            self._style.theme_use("clam")
+        except tk.TclError:
+            pass
+        if theme == "oscuro":
+            bg, fg, field = "#2b2b2b", "#f0f0f0", "#3c3f41"
+        else:
+            bg, fg, field = "#f0f0f0", "#000000", "#ffffff"
+        self.configure(bg=bg)
+        self._style.configure(".", background=bg, foreground=fg, fieldbackground=field)
+        self._style.configure("TLabel", background=bg, foreground=fg)
+        self._style.configure("TFrame", background=bg)
+        self._style.configure("TLabelframe", background=bg, foreground=fg)
+        self._style.configure("TLabelframe.Label", background=bg, foreground=fg)
+        self._style.configure("TNotebook", background=bg)
+        self._style.configure("TNotebook.Tab", background=bg, foreground=fg)
+        self._style.configure("Treeview", background=field, foreground=fg, fieldbackground=field)
+        self._prefs["theme"] = theme
+        # persistir inmediatamente
+        try:
+            prefs.save_prefs(self._prefs)
+        except OSError:
+            pass
+
+    def exportar_png(self):
+        """Exporta todos los gráficos embebidos a PNG (matplotlib savefig), sin abrir ventanas."""
+        figs = [
+            ("ventas_por_dia", self.fig_ventas),
+            ("top_tipos_por_monto", self.fig_pie),
+            ("precio_base_vs_venta", self.fig_det),
+            ("subasta_base_vs_final", self.fig_sub),
+        ]
+        rutas = []
+        try:
+            for name, fig in figs:
+                rutas.append(str(export.export_figure(fig, self.output_dir, name)))
+            messagebox.showinfo("Exportación PNG", "Gráficos guardados en:\n" + "\n".join(rutas))
+        except Exception as e:
+            messagebox.showerror("Error al exportar PNG", str(e))
+
+    def _on_close(self):
+        try:
+            self._prefs["window"] = self.winfo_geometry()
+            self._prefs["theme"] = self._var_tema.get()
+            f = dict(self._prefs.get("filters", {}))
+            f.update(self._leer_filtros())
+            self._prefs["filters"] = f
+            prefs.save_prefs(self._prefs)
+        except Exception:
+            pass
+        self.destroy()
+
+    def _leer_filtros(self):
+        return {
+            "mes": self.cmb_mes.get() if hasattr(self, "cmb_mes") else None,
+            "anio": self.spn_anio.get() if hasattr(self, "spn_anio") else None,
+            "estado": self.cmb_estado.get() if hasattr(self, "cmb_estado") else "Todos",
+            "fecha_desde": self.ent_desde.get() if hasattr(self, "ent_desde") else "",
+            "fecha_hasta": self.ent_hasta.get() if hasattr(self, "ent_hasta") else "",
+            "marca": self.cmb_marca.get() if hasattr(self, "cmb_marca") else "Todas",
+            "tipo": self.cmb_tipo.get() if hasattr(self, "cmb_tipo") else "Todos",
+            "rut": self.ent_rut.get() if hasattr(self, "ent_rut") else "",
+        }
 
     # ---------- Barra superior: mes / año / estado ----------
     def _crear_barra_periodo(self):
@@ -125,6 +221,41 @@ class App(tk.Tk):
             side="left", padx=15
         )
 
+        # --- Filtros más ricos (fila 2) ---
+        filtros = self._prefs.get("filters", {})
+        barra2 = ttk.Frame(barra)
+        barra2.pack(side="left", fill="x", padx=10, pady=(0, 8))
+
+        ttk.Label(barra2, text="Desde (YYYY-MM-DD):").pack(side="left", padx=(0, 2))
+        self.ent_desde = ttk.Entry(barra2, width=12)
+        self.ent_desde.insert(0, filtros.get("fecha_desde") or "")
+        self.ent_desde.pack(side="left")
+        self.ent_desde.bind("<Return>", lambda e: self.actualizar_todo())
+
+        ttk.Label(barra2, text="Hasta:").pack(side="left", padx=(8, 2))
+        self.ent_hasta = ttk.Entry(barra2, width=12)
+        self.ent_hasta.insert(0, filtros.get("fecha_hasta") or "")
+        self.ent_hasta.pack(side="left")
+        self.ent_hasta.bind("<Return>", lambda e: self.actualizar_todo())
+
+        ttk.Label(barra2, text="Marca:").pack(side="left", padx=(8, 2))
+        self.cmb_marca = ttk.Combobox(barra2, values=["Todas"], state="readonly", width=14)
+        self.cmb_marca.current(0)
+        self.cmb_marca.pack(side="left")
+        self.cmb_marca.bind("<<ComboboxSelected>>", lambda e: self.actualizar_todo())
+
+        ttk.Label(barra2, text="Tipo:").pack(side="left", padx=(8, 2))
+        self.cmb_tipo = ttk.Combobox(barra2, values=["Todos"], state="readonly", width=14)
+        self.cmb_tipo.current(0)
+        self.cmb_tipo.pack(side="left")
+        self.cmb_tipo.bind("<<ComboboxSelected>>", lambda e: self.actualizar_todo())
+
+        ttk.Label(barra2, text="RUT:").pack(side="left", padx=(8, 2))
+        self.ent_rut = ttk.Entry(barra2, width=12)
+        self.ent_rut.insert(0, filtros.get("rut") or "")
+        self.ent_rut.pack(side="left")
+        self.ent_rut.bind("<Return>", lambda e: self.actualizar_todo())
+
     def _cargar_estados(self):
         """Llena el combo de estados con los valores que existan en la BD."""
         try:
@@ -144,10 +275,62 @@ class App(tk.Tk):
             anio = date.today().year
         return anio, mes
 
-    def _filtro_pedidos(self, todo_historial=False):
-        """Arma el WHERE (mes + estado) para consultas sobre la tabla pedido (alias p)."""
+    def _cargar_catalogos_filtros(self):
+        """Llena combos de marca / tipo desde la BD."""
+        try:
+            marcas = consultar("SELECT nombre_marca FROM marca ORDER BY nombre_marca")
+            self.cmb_marca["values"] = ["Todas"] + [m[0] for m in marcas]
+            self.cmb_marca.current(0)
+        except Exception:
+            pass
+        try:
+            tipos = consultar("SELECT nombre_tipo FROM tipo_ropa ORDER BY nombre_tipo")
+            self.cmb_tipo["values"] = ["Todos"] + [t[0] for t in tipos]
+            self.cmb_tipo.current(0)
+        except Exception:
+            pass
+
+    def _filtros_extra_pedidos(self):
+        """Filtros ricos adicionales sobre pedido p (RUT + marca/tipo vía EXISTS). Devuelve (conds, params)."""
         cond, params = [], []
-        if not todo_historial:
+        rut = self.ent_rut.get().strip() if hasattr(self, "ent_rut") else ""
+        if rut:
+            cond.append("p.rut_cliente ILIKE %s")
+            params.append(f"%{rut}%")
+        marca = self.cmb_marca.get() if hasattr(self, "cmb_marca") else "Todas"
+        if marca and marca != "Todas":
+            cond.append(
+                "EXISTS (SELECT 1 FROM detalle_pedido dp2 JOIN ropa r2 ON r2.codigo_prenda=dp2.codigo_prenda "
+                "JOIN marca m2 ON m2.id_marca=r2.id_marca WHERE dp2.id_pedido=p.id_pedido AND m2.nombre_marca=%s)"
+            )
+            params.append(marca)
+        tipo = self.cmb_tipo.get() if hasattr(self, "cmb_tipo") else "Todos"
+        if tipo and tipo != "Todos":
+            cond.append(
+                "EXISTS (SELECT 1 FROM detalle_pedido dp3 JOIN ropa r3 ON r3.codigo_prenda=dp3.codigo_prenda "
+                "JOIN tipo_ropa t3 ON t3.id_tipo_ropa=r3.id_tipo_ropa WHERE dp3.id_pedido=p.id_pedido AND t3.nombre_tipo=%s)"
+            )
+            params.append(tipo)
+        return cond, params
+
+    def _rango_fechas(self):
+        """Rango desde/hasta (YYYY-MM-DD). Si hay alguno, anula mes/año. Devuelve (conds, params) sobre p.fecha_pedido."""
+        desde = self.ent_desde.get().strip() if hasattr(self, "ent_desde") else ""
+        hasta = self.ent_hasta.get().strip() if hasattr(self, "ent_hasta") else ""
+        cond, params = [], []
+        if desde:
+            cond.append("p.fecha_pedido >= %s"); params.append(desde)
+        if hasta:
+            cond.append("p.fecha_pedido < (%s::date + INTERVAL '1 day')"); params.append(hasta)
+        return cond, params, bool(desde or hasta)
+
+    def _filtro_pedidos(self, todo_historial=False):
+        """Arma el WHERE (período + estado + rango + marca/tipo + RUT) sobre tabla pedido (alias p)."""
+        cond, params = [], []
+        rango_cond, rango_params, rango_activo = self._rango_fechas()
+        if rango_activo:
+            cond += rango_cond; params += rango_params
+        elif not todo_historial:
             anio, mes = self._periodo()
             ini, fin = rango_mes(anio, mes)
             cond.append("p.fecha_pedido >= %s AND p.fecha_pedido < %s")
@@ -156,6 +339,8 @@ class App(tk.Tk):
         if estado and estado != "Todos":
             cond.append("p.estado_pedido = %s")
             params.append(estado)
+        extra_cond, extra_params = self._filtros_extra_pedidos()
+        cond += extra_cond; params += extra_params
         where = ("WHERE " + " AND ".join(cond)) if cond else ""
         return where, params
 
@@ -182,6 +367,8 @@ class App(tk.Tk):
             ("Compras por cliente", self.cargar_detalle),
             ("Subastas finalizadas", self.cargar_subastas),
             ("Clientes con +1 teléfono", self.cargar_multitelefono),
+            ("Reservas", self.cargar_reservas),
+            ("Calidad de datos", self.cargar_qa),
         ]
         errores = []
         for nombre, cargar in cargas:
@@ -682,6 +869,140 @@ class App(tk.Tk):
         filas = consultar(sql)
         llenar_tabla(self.tree_multi, filas)
         self.lbl_multi.config(text=f"{len(filas)} cliente(s) con más de un número de teléfono")
+
+    # ---------- Pestaña 7: Reservas (tabla no explotada + CRUD mínimo) ----------
+    def _crear_tab_reservas(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="  Reservas  ")
+
+        barra = ttk.Frame(tab)
+        barra.pack(fill="x", padx=10, pady=10)
+        ttk.Button(barra, text="Confirmar reserva", command=self._confirmar_reserva).pack(side="left", padx=5)
+        ttk.Button(barra, text="Baja lógica", command=self._baja_reserva).pack(side="left", padx=5)
+        ttk.Button(barra, text="Actualizar", command=self.cargar_reservas).pack(side="left", padx=5)
+        self.lbl_reservas = ttk.Label(barra, text="")
+        self.lbl_reservas.pack(side="right")
+
+        columnas = [
+            ("id", "ID", 60, "center"),
+            ("rut", "RUT", 110, "center"),
+            ("cliente", "Cliente", 180, "w"),
+            ("codigo", "Código", 80, "center"),
+            ("prenda", "Prenda", 120, "w"),
+            ("monto", "Monto", 100, "e"),
+            ("conf", "Confirmada", 90, "center"),
+            ("fecha", "Fecha", 120, "center"),
+        ]
+        frame, self.tree_reservas = crear_tabla(tab, columnas)
+        frame.pack(fill="both", expand=True, padx=10, pady=10)
+
+    def cargar_reservas(self):
+        sql = """
+            SELECT r.id_reserva, r.rut_cliente,
+                   c.nombre || ' ' || c.apellido AS cliente,
+                   r.codigo_prenda, COALESCE(tr.nombre_tipo, ''),
+                   r.monto, r.confirmacion, r.fecha_reserva
+            FROM reserva r
+            LEFT JOIN cliente c ON c.rut_cliente = r.rut_cliente
+            LEFT JOIN ropa ro ON ro.codigo_prenda = r.codigo_prenda
+            LEFT JOIN tipo_ropa tr ON tr.id_tipo_ropa = ro.id_tipo_ropa
+            ORDER BY r.id_reserva
+        """
+        filas = consultar(sql)
+        llenar_tabla(
+            self.tree_reservas,
+            [(i, rut, cli, cod, prenda, clp(m), "Sí" if conf else "No",
+              fecha.strftime("%d-%m-%Y %H:%M") if fecha else "-")
+             for i, rut, cli, cod, prenda, m, conf, fecha in filas],
+        )
+        self.lbl_reservas.config(text=f"{len(filas)} reserva(s)")
+
+    def _reserva_seleccionada(self):
+        sel = self.tree_reservas.selection()
+        if not sel:
+            messagebox.showwarning("Reserva", "Selecciona una reserva.")
+            return None
+        return int(self.tree_reservas.item(sel[0], "values")[0])
+
+    def _confirmar_reserva(self):
+        id_reserva = self._reserva_seleccionada()
+        if id_reserva is None:
+            return
+        if not messagebox.askyesno("Confirmar", f"¿Confirmar reserva {id_reserva}?"):
+            return
+        try:
+            import crud_cyclothing as crud
+            with _con_escritura() as con:
+                crud.confirmar_reserva(id_reserva, con=con)
+            self.cargar_reservas()
+        except Exception as e:
+            messagebox.showerror("Error", str(e))
+
+    def _baja_reserva(self):
+        id_reserva = self._reserva_seleccionada()
+        if id_reserva is None:
+            return
+        if not messagebox.askyesno("Baja lógica", f"¿Dar de baja la reserva {id_reserva}? (activo=false; no se borra)"):
+            return
+        try:
+            import crud_cyclothing as crud
+            with _con_escritura() as con:
+                crud.soft_delete_reserva(id_reserva, con=con)
+            self.cargar_reservas()
+        except Exception as e:
+            messagebox.showerror("Error", str(e))
+
+    # ---------- Pestaña 8: Control de calidad de datos (QA) ----------
+    def _crear_tab_qa(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="  Calidad de datos  ")
+
+        barra = ttk.Frame(tab)
+        barra.pack(fill="x", padx=10, pady=10)
+        ttk.Button(barra, text="Re-auditar", command=self.cargar_qa).pack(side="left", padx=5)
+        self.lbl_qa = ttk.Label(barra, text="", font=("Segoe UI", 11, "bold"))
+        self.lbl_qa.pack(side="left", padx=10)
+
+        txt_frame = ttk.Frame(tab)
+        txt_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        self.txt_qa = tk.Text(txt_frame, wrap="none", font=("Consolas", 9))
+        yscroll = ttk.Scrollbar(txt_frame, orient="vertical", command=self.txt_qa.yview)
+        self.txt_qa.configure(yscrollcommand=yscroll.set)
+        self.txt_qa.pack(side="left", fill="both", expand=True)
+        yscroll.pack(side="right", fill="y")
+
+    def cargar_qa(self):
+        """Ejecuta el módulo QA en solo lectura; muestra hallazgos + SQL sugerido (no aplica)."""
+        try:
+            import qa_cyclothing as qa
+            con = psycopg2.connect(**DB_CONFIG)
+            con.set_session(readonly=True, autocommit=True)
+            try:
+                findings = qa.run_quality_checks(con, include_extra=True)
+            finally:
+                con.close()
+        except Exception as e:
+            messagebox.showerror("Error QA", f"No se pudo auditar la base de datos:\n{e}")
+            return
+        n_issue = sum(1 for f in findings if f.count)
+        base_err = sum(1 for f in findings if f.base_rule and f.severity == "error" and f.count)
+        self.lbl_qa.config(
+            text=f"{len(findings)} reglas · {n_issue} con inconsistencias · {base_err} error(es) en reglas base",
+            foreground="#C62828" if base_err else "#2E7D32",
+        )
+        self.txt_qa.delete("1.0", tk.END)
+        self.txt_qa.insert(tk.END, qa.findings_to_markdown(findings))
+        self.txt_qa.insert(tk.END, "\n\n" + "=" * 60 + "\nSQL SUGERIDO (NO APLICADO)\n" + "=" * 60 + "\n")
+        self.txt_qa.insert(tk.END, qa.findings_to_sql(findings))
+
+    def actualizar_todo_qa(self):
+        self.cargar_qa()
+
+
+def _con_escritura():
+    """Contexto de conexión con transacción para CRUD (commit/rollback)."""
+    from db_cyclothing import transaction
+    return transaction()
 
 
 if __name__ == "__main__":
