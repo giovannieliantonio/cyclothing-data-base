@@ -14,12 +14,10 @@ import psycopg2
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
-DB_CONFIG ={
-    "host": '10.7.50.11',
-    "database": 'cyclothing',
-    "user": "cyclothing_dev",
-    "password": 'nMqst7a4',
-}
+from db_cyclothing import db_config
+
+# Conexión por variables de entorno; sin credenciales hardcodeadas. Ver .env.example.
+DB_CONFIG = db_config()
 
 MESES = [
     "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
