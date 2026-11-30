@@ -1,26 +1,26 @@
 # Apuntes — Base de Datos
 
-## Unidad 1 — Introducción
+## Introducción
 
 - Conceptos: dato, información, base de datos.
 - Modelos de datos: relacional, jerárquico, de red, orientado a objetos.
 - Ventajas de un SGBD frente a archivos planos.
 
-## Unidad 2 — Modelo Entidad-Relación
+## Modelo Entidad-Relación
 
 - Entidades, atributos, relaciones.
 - Cardinalidades: 1:1, 1:N, N:M.
 - Entidades débiles y dependencias.
 - Ver [`modelo_er.md`](./modelo_er.md).
 
-## Unidad 3 — Modelo Relacional
+## Modelo Relacional
 
 - Tablas, filas (tuplas) y columnas (atributos).
 - Claves primarias (PK) y foráneas (FK).
 - Integridad referencial y de dominio.
 - Normalización: 1FN, 2FN, 3FN, FNBC.
 
-## Unidad 4 — SQL
+## SQL
 
 - **DDL:** `CREATE`, `ALTER`, `DROP`, `TRUNCATE`.
 - **DML:** `INSERT`, `UPDATE`, `DELETE`.

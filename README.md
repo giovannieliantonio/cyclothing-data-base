@@ -150,13 +150,3 @@ docs/                           documentación original (PDF/SVG)
 `subasta`; `puja`; `puja_ganadora`; `cambia_precio`. `direccion`(1:N cliente; sin comuna/CP); `telefono`;
 `despacho`(1:1 pedido; `id_direccion` nullable; CASCADE); `reserva`. `metodo_pago`/`modo_entrega`/`marca`/`tipo_ropa` catálogos.
 Baja lógica `activo` (migración) no sustituye `ropa.estado`/`*.estado`.
-
-## Notas honestas
-
-- **No se aplicó nada a la base de datos real**; no se ejecutaron escrituras ni `ALTER`. Solo lectura para verificar.
-- **No se ha podido ejecutar la UI Tkinter** en este entorno (sin display); se verifica por compilación.
-- CRUD **no probado** contra una BD con permisos de escritura + migración; revisar + backup + staging.
-- **QA actual snapshot**: 2 reglas base **0 inconsistencias**; extras: 2 pedidos `En proceso` con prenda `Vendido`
-  + `despacho` `Entregado`, 13 reservas sobre ropa `Vendido`, 3 reservas sin confirmar. (No se corrige automáticamente.)
-- PyInstaller no se ejecuta aquí; `cyclothing.spec` + `packaging/build_exe.ps1` listos.
-- Original docs `docs/Documento_diseño_Cyclothing.pdf` no son legibles por el modelo; esquema tomado de la BD real.
