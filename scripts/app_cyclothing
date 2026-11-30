@@ -14,15 +14,12 @@ import psycopg2
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
-
 DB_CONFIG ={
     "host": '10.7.50.11',
     "database": 'cyclothing',
     "user": "cyclothing_dev",
     "password": 'nMqst7a4',
 }
-
-
 
 MESES = [
     "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
@@ -70,10 +67,12 @@ def crear_tabla(parent, columnas):
     return frame, tree
 
 
-def llenar_tabla(tree, filas):
+def llenar_tabla(tree, filas, tags=None):
+    """Llena el Treeview. tags (opcional) = lista paralela a filas con el tag de cada fila."""
     tree.delete(*tree.get_children())
-    for fila in filas:
-        tree.insert("", tk.END, values=fila)
+    for i, fila in enumerate(filas):
+        tag = (tags[i],) if tags and tags[i] else ()
+        tree.insert("", tk.END, values=fila, tags=tag)
 
 
 # === APLICACIÓN ===
@@ -91,6 +90,9 @@ class App(tk.Tk):
         self._crear_tab_ventas()
         self._crear_tab_prendas()
         self._crear_tab_clientes()
+        self._crear_tab_detalle()
+        self._crear_tab_subastas()
+        self._crear_tab_multitelefono()
 
         self._cargar_estados()
         self.actualizar_todo()
@@ -105,16 +107,21 @@ class App(tk.Tk):
         self.cmb_mes = ttk.Combobox(barra, values=MESES, state="readonly", width=12)
         self.cmb_mes.current(hoy.month - 1)
         self.cmb_mes.pack(side="left")
+        self.cmb_mes.bind("<<ComboboxSelected>>", lambda e: self.actualizar_todo())
 
         ttk.Label(barra, text="Año:").pack(side="left", padx=(15, 2))
-        self.spn_anio = ttk.Spinbox(barra, from_=2000, to=2100, width=6)
+        self.spn_anio = ttk.Spinbox(
+            barra, from_=2000, to=2100, width=6, command=lambda: self.actualizar_todo()
+        )
         self.spn_anio.set(hoy.year)
         self.spn_anio.pack(side="left")
+        self.spn_anio.bind("<Return>", lambda e: self.actualizar_todo())
 
         ttk.Label(barra, text="Estado del pedido:").pack(side="left", padx=(15, 2))
         self.cmb_estado = ttk.Combobox(barra, values=["Todos"], state="readonly", width=16)
         self.cmb_estado.current(0)
         self.cmb_estado.pack(side="left")
+        self.cmb_estado.bind("<<ComboboxSelected>>", lambda e: self.actualizar_todo())
 
         ttk.Button(barra, text="Actualizar", command=self.actualizar_todo).pack(
             side="left", padx=15
@@ -154,13 +161,42 @@ class App(tk.Tk):
         where = ("WHERE " + " AND ".join(cond)) if cond else ""
         return where, params
 
+    def _filtro_fecha(self, columna, todo_historial):
+        """WHERE para filtrar una columna de fecha por el mes/año de la barra superior."""
+        if todo_historial:
+            return "", []
+        anio, mes = self._periodo()
+        ini, fin = rango_mes(anio, mes)
+        return f"WHERE {columna} >= %s AND {columna} < %s", [ini, fin]
+
+    def _texto_periodo(self, todo_historial):
+        if todo_historial:
+            return "todo el historial"
+        anio, mes = self._periodo()
+        return f"{MESES[mes - 1]} {anio}"
+
     def actualizar_todo(self):
-        try:
-            self.cargar_ventas()
-            self.cargar_prendas()
-            self.cargar_clientes()
-        except Exception as e:
-            messagebox.showerror("Error", f"Ocurrió un error al consultar la base de datos:\n{e}")
+        """Recarga todas las pestañas; si una falla, las demás se siguen cargando."""
+        cargas = [
+            ("Ventas del mes", self.cargar_ventas),
+            ("Prenda más vendida", self.cargar_prendas),
+            ("Clientes", self.cargar_clientes),
+            ("Compras por cliente", self.cargar_detalle),
+            ("Subastas finalizadas", self.cargar_subastas),
+            ("Clientes con +1 teléfono", self.cargar_multitelefono),
+        ]
+        errores = []
+        for nombre, cargar in cargas:
+            try:
+                cargar()
+            except psycopg2.OperationalError as e:
+                # Problema de conexión
+                errores.append(f"No se pudo conectar a la base de datos:\n{e}")
+                break
+            except Exception as e:
+                errores.append(f"[{nombre}] {e}")
+        if errores:
+            messagebox.showerror("Error", "\n\n".join(errores))
 
     # ---------- Pestaña 1: Ventas del mes ----------
     def _crear_tab_ventas(self):
@@ -316,7 +352,7 @@ class App(tk.Tk):
         else:
             self.lbl_top.config(text="Más vendida: sin ventas en este período")
 
-        # Gráfico circular: top 5 por monto (como tu consulta original)
+        # Gráfico circular: top 5 por monto 
         self.ax_pie.clear()
         top5 = sorted(tipos, key=lambda x: x[2] or 0, reverse=True)[:5]
         if top5:
@@ -381,6 +417,273 @@ class App(tk.Tk):
             [(r, n, a, tel or "-", ped, clp(g)) for r, n, a, tel, ped, g in filas],
         )
         self.lbl_n_clientes.config(text=f"{len(filas)} clientes")
+
+
+    # ---------- Pestaña 4: Compras por cliente 
+    def _crear_tab_detalle(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="  Compras por cliente  ")
+
+        resumen = ttk.Frame(tab)
+        resumen.pack(fill="x", padx=10, pady=10)
+        self.lbl_det_lineas = ttk.Label(resumen, text="Prendas vendidas: -", font=("Segoe UI", 11, "bold"))
+        self.lbl_det_lineas.pack(side="left", padx=(0, 30))
+        self.lbl_det_rebaja = ttk.Label(resumen, text="Rebaja acumulada: -", font=("Segoe UI", 11))
+        self.lbl_det_rebaja.pack(side="left", padx=(0, 30))
+        self.lbl_det_inventario = ttk.Label(resumen, text="", font=("Segoe UI", 11, "bold"))
+        self.lbl_det_inventario.pack(side="left")
+        self.var_det_hist = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            resumen, text="Ver todo el historial (ignorar mes)",
+            variable=self.var_det_hist, command=self.cargar_detalle,
+        ).pack(side="right")
+
+        self.fig_det = Figure(figsize=(8, 2.6), dpi=100)
+        self.ax_det = self.fig_det.add_subplot(111)
+        self.canvas_det = FigureCanvasTkAgg(self.fig_det, master=tab)
+        self.canvas_det.get_tk_widget().pack(fill="x", padx=10)
+
+        columnas = [
+            ("pedido", "Pedido", 60, "center"),
+            ("nombre", "Nombre", 100, "w"),
+            ("apellido", "Apellido", 100, "w"),
+            ("rut", "RUT", 95, "center"),
+            ("codigo", "Código", 80, "center"),
+            ("prenda", "Prenda", 110, "w"),
+            ("base", "Precio base", 95, "e"),
+            ("nuevo", "Precio venta", 95, "e"),
+            ("dif", "Diferencia", 90, "e"),
+            ("estado", "Estado prenda", 100, "center"),
+        ]
+        frame, self.tree_det = crear_tabla(tab, columnas)
+        self.tree_det.tag_configure("alerta", foreground="#C62828")
+        frame.pack(fill="both", expand=True, padx=10, pady=10)
+
+    def cargar_detalle(self):
+        hist = self.var_det_hist.get()
+        where, params = self._filtro_fecha("Pedido.fecha_pedido", hist)
+        sql = f"""
+            SELECT Pedido.id_pedido,
+                   Cliente.nombre,
+                   Cliente.apellido,
+                   Cliente.rut_cliente,
+                   Ropa.codigo_prenda,
+                   Tipo_ropa.nombre_tipo AS prenda,
+                   Ropa.precio AS precio_base,
+                   Detalle_Pedido.precio_venta AS precio_nuevo,
+                   Ropa.estado
+            FROM Pedido
+            JOIN Cliente ON Cliente.rut_cliente = Pedido.rut_cliente
+            JOIN Detalle_Pedido ON Detalle_Pedido.id_pedido = Pedido.id_pedido
+            JOIN Ropa ON Ropa.codigo_prenda = Detalle_Pedido.codigo_prenda
+            JOIN Tipo_ropa ON Tipo_ropa.id_tipo_ropa = Ropa.id_tipo_ropa
+            {where}
+            ORDER BY Pedido.id_pedido
+        """
+        filas = consultar(sql, params)
+
+        tabla, tags = [], []
+        rebaja_total, inconsistentes = 0.0, 0
+        por_tipo = {}  # tipo -> [suma_base, suma_venta, n]
+        for id_p, nom, ape, rut, cod, prenda, base, nuevo, estado in filas:
+            base_f, nuevo_f = float(base or 0), float(nuevo or 0)
+            rebaja_total += base_f - nuevo_f
+            # Control de inventario: una prenda vendida debe figurar como "Vendido"
+            alerta = (estado or "").strip().lower() != "vendido"
+            inconsistentes += alerta
+            acum = por_tipo.setdefault(prenda, [0.0, 0.0, 0])
+            acum[0] += base_f
+            acum[1] += nuevo_f
+            acum[2] += 1
+            tabla.append((id_p, nom, ape, rut, cod, prenda, clp(base_f), clp(nuevo_f),
+                          clp(nuevo_f - base_f), estado))
+            tags.append("alerta" if alerta else None)
+        llenar_tabla(self.tree_det, tabla, tags)
+
+        self.lbl_det_lineas.config(text=f"Prendas vendidas: {len(filas)}")
+        self.lbl_det_rebaja.config(text=f"Rebaja acumulada: {clp(rebaja_total)}")
+        if inconsistentes:
+            self.lbl_det_inventario.config(
+                text=f"⚠ {inconsistentes} prenda(s) vendida(s) sin estado 'Vendido'", foreground="#C62828")
+        else:
+            self.lbl_det_inventario.config(text="✔ Inventario consistente", foreground="#2E7D32")
+
+        # Gráfico: precio base vs precio de venta promedio por tipo de prenda
+        self.ax_det.clear()
+        if por_tipo:
+            tipos = sorted(por_tipo)
+            xs = range(len(tipos))
+            ancho = 0.38
+            self.ax_det.bar([x - ancho / 2 for x in xs], [por_tipo[t][0] / por_tipo[t][2] for t in tipos],
+                            ancho, label="Precio base", color="#90A4AE")
+            self.ax_det.bar([x + ancho / 2 for x in xs], [por_tipo[t][1] / por_tipo[t][2] for t in tipos],
+                            ancho, label="Precio de venta", color="#4CAF50")
+            self.ax_det.set_xticks(list(xs))
+            self.ax_det.set_xticklabels(tipos, fontsize=8)
+            self.ax_det.legend(fontsize=8)
+            self.ax_det.set_title(
+                f"Precio base vs precio de venta por tipo de prenda - {self._texto_periodo(hist)}",
+                fontsize=10,
+            )
+            self.ax_det.tick_params(labelsize=8)
+        else:
+            self.ax_det.text(0.5, 0.5, f"Sin ventas ({self._texto_periodo(hist)})", ha="center", va="center")
+            self.ax_det.axis("off")
+        self.fig_det.tight_layout()
+        self.canvas_det.draw()
+
+    # ---------- Pestaña 5: Subastas finalizadas 
+    def _crear_tab_subastas(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="  Subastas finalizadas  ")
+
+        resumen = ttk.Frame(tab)
+        resumen.pack(fill="x", padx=10, pady=10)
+        self.lbl_sub_n = ttk.Label(resumen, text="Subastas: -", font=("Segoe UI", 11, "bold"))
+        self.lbl_sub_n.pack(side="left", padx=(0, 30))
+        self.lbl_sub_inc = ttk.Label(resumen, text="Ganancia sobre base: -", font=("Segoe UI", 11))
+        self.lbl_sub_inc.pack(side="left", padx=(0, 30))
+        self.lbl_sub_aud = ttk.Label(resumen, text="", font=("Segoe UI", 11, "bold"))
+        self.lbl_sub_aud.pack(side="left")
+        self.var_sub_hist = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            resumen, text="Ver todo el historial (ignorar mes)",
+            variable=self.var_sub_hist, command=self.cargar_subastas,
+        ).pack(side="right")
+
+        self.fig_sub = Figure(figsize=(8, 2.8), dpi=100)
+        self.ax_sub = self.fig_sub.add_subplot(111)
+        self.canvas_sub = FigureCanvasTkAgg(self.fig_sub, master=tab)
+        self.canvas_sub.get_tk_widget().pack(fill="x", padx=10)
+
+        columnas = [
+            ("puja", "Puja gan.", 65, "center"),
+            ("nombre", "Nombre", 90, "w"),
+            ("apellido", "Apellido", 90, "w"),
+            ("rut", "RUT", 90, "center"),
+            ("codigo", "Código", 75, "center"),
+            ("prenda", "Prenda", 100, "w"),
+            ("base", "Valor base", 90, "e"),
+            ("nuevo", "Valor nuevo", 90, "e"),
+            ("final", "Valor final", 90, "e"),
+            ("aud", "Auditoría", 80, "center"),
+        ]
+        frame, self.tree_sub = crear_tabla(tab, columnas)
+        self.tree_sub.tag_configure("alerta", foreground="#C62828")
+        frame.pack(fill="both", expand=True, padx=10, pady=10)
+
+    def cargar_subastas(self):
+        hist = self.var_sub_hist.get()
+        where, params = self._filtro_fecha("Puja_ganadora.fecha_cierre", hist)
+        sql = f"""
+            SELECT Cliente.nombre,
+                   Cliente.apellido,
+                   Cliente.rut_cliente,
+                   Ropa.codigo_prenda,
+                   Tipo_ropa.nombre_tipo AS prenda_subastada,
+                   Puja_ganadora.id_puja_ganadora,
+                   Subasta.precio_base AS valor_base,
+                   Cambia_precio.precio_nuevo AS valor_nuevo,
+                   Puja.monto_ofertado AS valor_final
+            FROM Puja_ganadora
+            JOIN Puja ON Puja.id_puja = Puja_ganadora.id_puja
+            JOIN Cliente ON Cliente.rut_cliente = Puja.rut_cliente
+            JOIN Subasta ON Subasta.id_subasta = Puja.id_subasta
+            JOIN Ropa ON Ropa.codigo_prenda = Subasta.codigo_prenda
+            JOIN Tipo_ropa ON Tipo_ropa.id_tipo_ropa = Ropa.id_tipo_ropa
+            JOIN Cambia_precio ON Cambia_precio.id_puja = Puja.id_puja
+            {where}
+            ORDER BY Puja_ganadora.id_puja_ganadora
+        """
+        filas = consultar(sql, params)
+
+        tabla, tags = [], []
+        total_base = total_final = 0.0
+        descuadres = 0
+        for nom, ape, rut, cod, prenda, id_pg, base, nuevo, final in filas:
+            base_f, nuevo_f, final_f = float(base or 0), float(nuevo or 0), float(final or 0)
+            total_base += base_f
+            total_final += final_f
+            # Auditoría: el precio registrado en Cambia_precio debe coincidir con la puja ganadora
+            ok = abs(nuevo_f - final_f) < 0.5
+            descuadres += not ok
+            tabla.append((id_pg, nom, ape, rut, cod, prenda, clp(base_f), clp(nuevo_f), clp(final_f),
+                          "✔ OK" if ok else "✖ No coincide"))
+            tags.append(None if ok else "alerta")
+        llenar_tabla(self.tree_sub, tabla, tags)
+
+        self.lbl_sub_n.config(text=f"Subastas finalizadas: {len(filas)}")
+        if total_base > 0:
+            pct = (total_final - total_base) / total_base * 100
+            self.lbl_sub_inc.config(
+                text=f"Ganancia sobre base: {clp(total_final - total_base)} ({pct:+.1f}%)")
+        else:
+            self.lbl_sub_inc.config(text="Ganancia sobre base: -")
+        if descuadres:
+            self.lbl_sub_aud.config(text=f"⚠ {descuadres} registro(s) no coinciden", foreground="#C62828")
+        else:
+            self.lbl_sub_aud.config(text="✔ Precios auditados OK", foreground="#2E7D32")
+
+        # Gráfico: valor base vs valor final de las últimas 15 subastas
+        self.ax_sub.clear()
+        ultimas = filas[-15:]
+        if ultimas:
+            xs = range(len(ultimas))
+            ancho = 0.38
+            self.ax_sub.bar([x - ancho / 2 for x in xs], [float(f[6] or 0) for f in ultimas],
+                            ancho, label="Valor base", color="#90A4AE")
+            self.ax_sub.bar([x + ancho / 2 for x in xs], [float(f[8] or 0) for f in ultimas],
+                            ancho, label="Valor final", color="#FF9800")
+            self.ax_sub.set_xticks(list(xs))
+            self.ax_sub.set_xticklabels([f"{f[3]}" for f in ultimas], rotation=45, ha="right", fontsize=8)
+            self.ax_sub.set_xlabel("Código de prenda", fontsize=8)
+            self.ax_sub.legend(fontsize=8)
+            self.ax_sub.set_title(
+                f"Valor base vs valor final (últimas {len(ultimas)} subastas) - {self._texto_periodo(hist)}",
+                fontsize=10,
+            )
+            self.ax_sub.tick_params(axis="y", labelsize=8)
+        else:
+            self.ax_sub.text(
+                0.5, 0.5, f"Sin subastas finalizadas ({self._texto_periodo(hist)})",
+                ha="center", va="center",
+            )
+            self.ax_sub.axis("off")
+        self.fig_sub.tight_layout()
+        self.canvas_sub.draw()
+
+    # ---------- Pestaña 6: Clientes con más de un teléfono 
+    def _crear_tab_multitelefono(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="  Clientes con +1 teléfono  ")
+
+        self.lbl_multi = ttk.Label(tab, text="", font=("Segoe UI", 11, "bold"))
+        self.lbl_multi.pack(anchor="w", padx=10, pady=10)
+
+        columnas = [
+            ("nombre", "Nombre", 160, "w"),
+            ("apellido", "Apellido", 160, "w"),
+            ("rut", "RUT", 120, "center"),
+            ("cant", "Cantidad de teléfonos", 150, "center"),
+        ]
+        frame, self.tree_multi = crear_tabla(tab, columnas)
+        frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+    def cargar_multitelefono(self):
+        sql = """
+            SELECT Cliente.nombre,
+                   Cliente.apellido,
+                   Cliente.rut_cliente,
+                   COUNT(Telefono.id_telefono) AS cantidad_telefonos
+            FROM Cliente
+            JOIN Telefono ON Telefono.rut_cliente = Cliente.rut_cliente
+            GROUP BY Cliente.rut_cliente, Cliente.nombre, Cliente.apellido
+            HAVING COUNT(Telefono.id_telefono) > 1
+            ORDER BY Cliente.apellido
+        """
+        filas = consultar(sql)
+        llenar_tabla(self.tree_multi, filas)
+        self.lbl_multi.config(text=f"{len(filas)} cliente(s) con más de un número de teléfono")
 
 
 if __name__ == "__main__":
