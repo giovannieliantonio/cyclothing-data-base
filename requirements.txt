@@ -1,0 +1,10 @@
+# Cyclothing — runtime
+psycopg2-binary>=2.9
+matplotlib>=3.8
+# Los scripts headless ya no requieren pandas (usan psycopg2 + listas).
+
+# Empaquetado ejecutable (build, no runtime):
+pyinstaller>=6.0
+
+# Opcional para desarrollo:
+# python-dotenv>=1.0   # no necesario: se carga .env manualmente
